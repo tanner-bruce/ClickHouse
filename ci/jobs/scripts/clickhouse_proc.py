@@ -203,6 +203,25 @@ class ClickHouseProc:
             verbose=True,
         )
 
+    def restart(self):
+        """Stop and restart ClickHouse server process(es), preserving minio/kafka."""
+        print("Restarting ClickHouse server")
+        replicas = 3 if self.is_db_replicated else 1
+        for proc, pid_file, run_path in (
+            (self.proc, self.pid_file, self.run_path0),
+            (self.proc_1, self.pid_file_replica_1, self.run_path1),
+            (self.proc_2, self.pid_file_replica_2, self.run_path2),
+        ):
+            if proc:
+                Shell.check(
+                    f"cd {run_path} && clickhouse stop --pid-path {Path(pid_file).parent} --max-tries 60 --do-not-kill >/dev/null",
+                    verbose=True,
+                )
+        for replica_num in range(replicas):
+            self.start(replica_num)
+            self.wait_ready(replica_num)
+        print("ClickHouse server restarted")
+
     @staticmethod
     def enable_thread_fuzzer_config():
         # For flaky check we also enable thread fuzzer

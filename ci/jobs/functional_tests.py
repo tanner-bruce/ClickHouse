@@ -225,8 +225,8 @@ def main():
         print(f"Workers count set from --workers: {args.workers}")
         workers = args.workers
     elif is_flaky_check:
-        workers = nproc
-        print(f"Workers count set to nproc for flaky check: {workers}")
+        workers = max(1, nproc - 1)
+        print(f"Workers count set to nproc-1 for flaky check: {workers}")
     else:
         print(f"Workers count set to optimal value: {nproc}")
         workers = nproc
@@ -355,6 +355,8 @@ def main():
         stages.remove(JobStages.RETRIES)
 
     tests = args.test
+    changed_tests = []
+    targeted_tests = []
 
     # for local run check if stateful tests are present to skip prepare_stateful_data and start faster if not
     has_stateful_tests = True
@@ -415,13 +417,18 @@ def main():
                 relevant_preview = ", ".join(relevant_tests[:20]) + ("..." if len(relevant_tests) > 20 else "")
                 print(f"[flaky-check] Step 3 — coverage-relevant tests ({len(relevant_tests)}): {relevant_preview if relevant_tests else '(none)'}")
 
-                # Merge all three sets preserving priority order (changed first)
-                seen: set = set()
-                tests = []
-                for t in list(changed_tests) + list(previously_failed) + list(relevant_tests):
+                # Build targeted list (previously failed + relevant), excluding changed tests.
+                changed_set = set(changed_tests)
+                seen: set = set(changed_set)
+                targeted_tests = []
+                for t in list(previously_failed) + list(relevant_tests):
                     if t not in seen:
                         seen.add(t)
-                        tests.append(t)
+                        targeted_tests.append(t)
+                print(f"[flaky-check] Targeted tests (previously failed + relevant): {len(targeted_tests)}")
+
+                # Combined list for the empty-check gate only
+                tests = list(changed_tests) + targeted_tests
                 print(f"[flaky-check] Total unique tests to run: {len(tests)}")
             else:
                 tests = targeter.get_changed_tests()
@@ -492,10 +499,8 @@ def main():
         ]
 
         if is_flaky_check:
-            # Thread fuzzer is disabled: it is only used in flaky check, not in regular
-            # stateless tests, making flaky check non-representative. It hasn't surfaced
-            # real issues in months.
-            # commands.append(CH.enable_thread_fuzzer_config)
+            # Thread fuzzer is NOT enabled here — it will be enabled before
+            # running changed/new tests (after the targeted-tests run).
             sanitizers = ("asan", "tsan", "msan", "ubsan")
             if any(san in args.options for san in sanitizers):
                 commands.append(lambda: CH.set_memory_ratio(0.8))
@@ -577,8 +582,7 @@ def main():
 
         global_time_limit = 0
         if is_flaky_check:
-            # Hard 45-minute wall-clock limit for the test runner.
-            FLAKY_CHECK_TIME_LIMIT = 35 * 60  # 35 min
+            FLAKY_CHECK_TIME_LIMIT = 45 * 60  # 45 min
             global_time_limit = max(
                 FLAKY_CHECK_TIME_LIMIT - int(stop_watch.duration), 0
             )
@@ -587,6 +591,39 @@ def main():
                 f" (elapsed so far: {int(stop_watch.duration)}s,"
                 f" remaining: {global_time_limit}s)"
             )
+
+            # Run 1: targeted tests (previously failed + relevant) — no thread
+            # fuzzer, per-worker partitioning (--flaky-check ensures same test
+            # goes to same worker).
+            if targeted_tests:
+                targeted_share = len(targeted_tests) / max(len(tests), 1)
+                targeted_time = max(int(global_time_limit * targeted_share), 120)
+                print(f"[flaky-check] Run 1: {len(targeted_tests)} targeted tests, time limit {targeted_time}s")
+                run_tests(
+                    tests=targeted_tests,
+                    extra_args=runner_options,
+                    random_order=True,
+                    rerun_count=rerun_count,
+                    global_time_limit=targeted_time,
+                )
+
+            # Run 2: changed/new tests — with thread fuzzer, parallel with self
+            # (--no-self-parallel disables per-worker partitioning).
+            if changed_tests:
+                CH.enable_thread_fuzzer_config()
+                CH.restart()
+                changed_time = max(
+                    FLAKY_CHECK_TIME_LIMIT - int(stop_watch.duration), 120
+                )
+                print(f"[flaky-check] Run 2: {len(changed_tests)} changed tests with thread fuzzer, time limit {changed_time}s")
+                run_tests(
+                    tests=list(changed_tests),
+                    extra_args=runner_options + " --no-self-parallel",
+                    random_order=True,
+                    rerun_count=rerun_count,
+                    global_time_limit=changed_time,
+                )
+
         elif is_targeted_check:
             job_timeout = int(3600 * 2.5)
             soft_limit_margin = 3600
@@ -598,28 +635,36 @@ def main():
                 f" (elapsed so far: {int(stop_watch.duration)}s)"
             )
 
-        tests_to_run = list(tests) if tests else tests
+            tests_to_run = list(tests) if tests else tests
 
-        for cnt in range(run_sets_cnt):
-            if run_sets_cnt > 1 and cnt > 0:
-                if is_targeted_check:
-                    job_timeout = int(3600 * 2.5)
-                    soft_limit_margin = 3600
+            for cnt in range(run_sets_cnt):
+                if cnt > 0:
                     global_time_limit = max(
                         job_timeout - soft_limit_margin - int(stop_watch.duration), 0
                     )
-                if global_time_limit <= 0:
-                    print(
-                        "NOTE: Time limit exhausted; stopping before next iteration"
-                    )
-                    break
+                    if global_time_limit <= 0:
+                        print(
+                            "NOTE: Time limit exhausted; stopping before next iteration"
+                        )
+                        break
 
+                run_tests(
+                    batch_num=batch_num if not tests_to_run else 0,
+                    batch_total=total_batches if not tests_to_run else 0,
+                    tests=tests_to_run,
+                    extra_args=runner_options,
+                    random_order=True,
+                    rerun_count=rerun_count,
+                    global_time_limit=global_time_limit,
+                )
+
+        else:
             run_tests(
-                batch_num=batch_num if not tests_to_run else 0,
-                batch_total=total_batches if not tests_to_run else 0,
-                tests=tests_to_run,
+                batch_num=batch_num,
+                batch_total=total_batches,
+                tests=list(tests) if tests else tests,
                 extra_args=runner_options,
-                random_order=is_flaky_check or is_targeted_check or is_bugfix_validation,
+                random_order=is_bugfix_validation,
                 rerun_count=rerun_count,
                 global_time_limit=global_time_limit,
             )
