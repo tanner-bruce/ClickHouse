@@ -508,17 +508,17 @@ class JobConfigs:
             requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
         ),
         Job.ParamSet(
+            parameter="amd_tsan, s3 storage, flaky check",
+            runs_on=RunnerLabels.AMD_LARGE,
+            requires=[ArtifactNames.CH_AMD_TSAN],
+        ),
+        Job.ParamSet(
             parameter="amd_debug, DatabaseReplicated, flaky check",
             runs_on=RunnerLabels.AMD_MEDIUM,
             requires=[ArtifactNames.CH_AMD_DEBUG],
         ),
     )
     stateless_tests_targeted_pr_jobs = common_ft_job_config.parametrize(
-        Job.ParamSet(
-            parameter="amd_tsan, s3 storage, targeted",
-            runs_on=RunnerLabels.AMD_LARGE,
-            requires=[ArtifactNames.CH_AMD_TSAN],
-        ),
         Job.ParamSet(
             parameter="amd_msan, targeted",
             runs_on=RunnerLabels.AMD_LARGE,
