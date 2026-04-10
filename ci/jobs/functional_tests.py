@@ -564,7 +564,7 @@ def main():
 
             run_tests(
                 tests=list(tests) if tests else tests,
-                extra_args=runner_options + " --self-parallel",
+                extra_args=runner_options,
                 random_order=True,
                 rerun_count=rerun_count,
                 global_time_limit=global_time_limit,
