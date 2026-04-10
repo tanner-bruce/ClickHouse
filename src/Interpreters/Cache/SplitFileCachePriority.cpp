@@ -21,6 +21,11 @@ size_t getRatio(size_t total, double ratio)
 }
 }
 
+namespace ErrorCodes
+{
+    extern const int NOT_ENOUGH_SPACE;
+}
+
 SplitFileCachePriority::SplitFileCachePriority(
     CachePriorityCreatorFunction creator_function,
     size_t max_size_,
@@ -122,22 +127,51 @@ bool SplitFileCachePriority::modifySizeLimits(
     double size_ratio_,
     const CacheStateGuard::Lock & lock)
 {
-    if (max_size == max_size_
-        && max_elements == max_elements_
-        && system_segment_size_ratio == size_ratio_)
+    /// Compare overall limits only. system_segment_size_ratio is immutable at runtime;
+    /// size_ratio_ is the inner SLRU ratio, not the split ratio.
+    if (max_size == max_size_ && max_elements == max_elements_)
         return false; /// Nothing to change.
 
-    max_data_segment_elements = getRatio(max_elements_, (1 - system_segment_size_ratio));
-    max_data_segment_size = getRatio(max_size_, (1 - system_segment_size_ratio));
+    const size_t new_data_size = getRatio(max_size_, (1 - system_segment_size_ratio));
+    const size_t new_data_elements = getRatio(max_elements_, (1 - system_segment_size_ratio));
+    const size_t new_system_size = getRatio(max_size_, system_segment_size_ratio);
+    const size_t new_system_elements = getRatio(max_elements_, system_segment_size_ratio);
 
-    max_system_segment_elements = getRatio(max_elements_, system_segment_size_ratio);
-    max_system_segment_size = getRatio(max_size_, system_segment_size_ratio);
+    /// Delegate to inner priorities. Each inner priority (LRU or SLRU)
+    /// has its own check and will throw NOT_ENOUGH_SPACE if the new limits
+    /// cannot be satisfied.
+    /// If Data succeeds but System throws, roll Data back to its previous limits.
+    const size_t prev_data_size = max_data_segment_size;
+    const size_t prev_data_elements = max_data_segment_elements;
 
     priorities_holder.at(SegmentType::Data)->modifySizeLimits(
-        max_data_segment_size, max_data_segment_elements, size_ratio_, lock);
+        new_data_size, new_data_elements, size_ratio_, lock);
 
-    priorities_holder.at(SegmentType::System)->modifySizeLimits(
-        max_system_segment_size, max_system_segment_elements, size_ratio_, lock);
+    try
+    {
+        priorities_holder.at(SegmentType::System)->modifySizeLimits(
+            new_system_size, new_system_elements, size_ratio_, lock);
+    }
+    catch (...)
+    {
+        /// Rollback Data segment to previous limits.
+        /// The Data priority was running with prev_data_size moments ago,
+        /// so its current usage fits -- this call will not throw.
+        priorities_holder.at(SegmentType::Data)->modifySizeLimits(
+            prev_data_size, prev_data_elements, size_ratio_, lock);
+        throw;
+    }
+
+    /// Both inner priorities succeeded -- update member state.
+    max_data_segment_size = new_data_size;
+    max_data_segment_elements = new_data_elements;
+    max_system_segment_size = new_system_size;
+    max_system_segment_elements = new_system_elements;
+
+    /// Update base class limits so getSizeLimit() / getElementsLimit()
+    /// return correct values for the post-resize assertion in doDynamicResize
+    max_size = max_size_;
+    max_elements = max_elements_;
 
     return true;
 }

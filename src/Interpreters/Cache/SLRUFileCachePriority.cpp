@@ -19,6 +19,7 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
+    extern const int NOT_ENOUGH_SPACE;
 }
 
 namespace
@@ -261,9 +262,13 @@ bool SLRUFileCachePriority::collectCandidatesForEviction(
 {
     if (is_total_space_cleanup)
     {
+        /// Use per-queue local stat objects so that each sub-queue's
+        /// stopping condition sees only its own accumulated releasable bytes,
+        /// not the cumulative total from both passes.
+        FileCacheReserveStat probationary_stat;
         bool success_probationary = probationary_queue.collectCandidatesForEviction(
             eviction_info,
-            stat,
+            probationary_stat,
             res,
             invalidated_entries,
             reservee,
@@ -280,9 +285,10 @@ bool SLRUFileCachePriority::collectCandidatesForEviction(
         /// We do not use collectCandidatesForEvictionInProtected method,
         /// because it will "downgrade" instead of remove,
         /// but for total space cleanup we need remove.
+        FileCacheReserveStat protected_stat;
         bool success_protected = protected_queue.collectCandidatesForEviction(
             eviction_info,
-            stat,
+            protected_stat,
             res,
             invalidated_entries,
             reservee,
@@ -292,6 +298,9 @@ bool SLRUFileCachePriority::collectCandidatesForEviction(
             origin_info,
             cache_guard,
             state_guard);
+
+        stat += probationary_stat;
+        stat += protected_stat;
 
         return success_probationary && success_protected;
     }
@@ -755,8 +764,44 @@ bool SLRUFileCachePriority::modifySizeLimits(
     if (max_size == max_size_ && max_elements == max_elements_ && size_ratio == size_ratio_)
         return false; /// Nothing to change.
 
-    protected_queue.modifySizeLimits(getRatio(max_size_, size_ratio_), getRatio(max_elements_, size_ratio_), 0, lock);
-    probationary_queue.modifySizeLimits(getRatio(max_size_, 1 - size_ratio_), getRatio(max_elements_, 1 - size_ratio_), 0, lock);
+    const size_t new_protected_size = getRatio(max_size_, size_ratio_);
+    const size_t new_protected_elements = getRatio(max_elements_, size_ratio_);
+    const size_t new_probationary_size = getRatio(max_size_, 1 - size_ratio_);
+    const size_t new_probationary_elements = getRatio(max_elements_, 1 - size_ratio_);
+
+    /// Preflight: verify both sub-queues can accept the new limits
+    /// before mutating either. This avoids partial state if one succeeds
+    /// and the other throws NOT_ENOUGH_SPACE.
+    const size_t protected_current_size = protected_queue.getSize(lock);
+    const size_t protected_current_elements = protected_queue.getElementsCount(lock);
+    const size_t probationary_current_size = probationary_queue.getSize(lock);
+    const size_t probationary_current_elements = probationary_queue.getElementsCount(lock);
+
+    if (protected_current_size > new_protected_size
+        || protected_current_elements > new_protected_elements)
+    {
+        throw Exception(
+            ErrorCodes::NOT_ENOUGH_SPACE,
+            "Cannot modify SLRU protected queue limits to {} in size and {} in elements: "
+            "current size: {}, current elements: {}",
+            new_protected_size, new_protected_elements,
+            protected_current_size, protected_current_elements);
+    }
+
+    if (probationary_current_size > new_probationary_size
+        || probationary_current_elements > new_probationary_elements)
+    {
+        throw Exception(
+            ErrorCodes::NOT_ENOUGH_SPACE,
+            "Cannot modify SLRU probationary queue limits to {} in size and {} in elements: "
+            "current size: {}, current elements: {}",
+            new_probationary_size, new_probationary_elements,
+            probationary_current_size, probationary_current_elements);
+    }
+
+    /// Both preflight checks passed -- safe to mutate.
+    protected_queue.modifySizeLimits(new_protected_size, new_protected_elements, 0, lock);
+    probationary_queue.modifySizeLimits(new_probationary_size, new_probationary_elements, 0, lock);
 
     max_size = max_size_;
     max_elements = max_elements_;

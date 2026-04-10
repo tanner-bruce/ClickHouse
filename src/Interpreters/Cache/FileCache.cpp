@@ -68,6 +68,7 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
+    extern const int NOT_ENOUGH_SPACE;
 }
 
 namespace FailPoints
@@ -2402,18 +2403,40 @@ bool FileCache::doDynamicResizeImpl(
 
     state_lock.lock();
 
-    /// Modify cache size limits.
-    /// From this point cache eviction will follow them.
-    main_priority->modifySizeLimits(
-        desired_limits.max_size,
-        desired_limits.max_elements,
-        desired_limits.slru_size_ratio,
-        state_lock);
+    /// Try to modify cache size limits.
+    /// If this fails (NOT_ENOUGH_SPACE), we must still proceed with
+    /// eviction and failed-candidates recovery, because removeQueueEntries
+    /// has already removed entries from the priority queue.
+    bool limits_applied = false;
+    try
+    {
+        main_priority->modifySizeLimits(
+            desired_limits.max_size,
+            desired_limits.max_elements,
+            desired_limits.slru_size_ratio,
+            state_lock);
+        limits_applied = true;
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() == ErrorCodes::NOT_ENOUGH_SPACE)
+        {
+            LOG_WARNING(
+                log, "Could not apply new size limits during resize "
+                "(not enough space freed): {}. "
+                "Will proceed with eviction and restore failed candidates.",
+                e.message());
+        }
+        else
+            throw;
+    }
 
     state_lock.unlock();
     write_lock.unlock();
 
     /// Do actual eviction from filesystem.
+    /// This must run even if limits were not applied, because queue entries
+    /// were already removed above and must be either evicted or restored.
     eviction_candidates.evict();
 
     chassert(!eviction_candidates.requiresAfterEvictWrite());
@@ -2422,27 +2445,74 @@ bool FileCache::doDynamicResizeImpl(
     auto failed_candidates = eviction_candidates.getFailedCandidates();
     if (failed_candidates.size() == 0)
     {
-        LOG_INFO(
-            log, "Successfully evicted {} cache elements needed for resize",
-            eviction_candidates.size());
+        if (limits_applied)
+        {
+            LOG_INFO(
+                log, "Successfully evicted {} cache elements needed for resize",
+                eviction_candidates.size());
 
-        result_limits = desired_limits;
-        return true;
+            result_limits = desired_limits;
+            return true;
+        }
+        else
+        {
+            /// Eviction succeeded but limits could not be applied.
+            /// The entries have been evicted from disk already, but the
+            /// priority limits remain at prev_limits. This is safe because
+            /// the priority currently has fewer entries than prev_limits allows.
+            LOG_WARNING(
+                log, "Dynamic resize evicted {} cache entries from disk but failed to apply "
+                "new limits (likely due to concurrent promotions). Limits remain at "
+                "max_size={}, max_elements={}",
+                eviction_candidates.size(), prev_limits.max_size, prev_limits.max_elements);
+
+            result_limits = prev_limits;
+            return false;
+        }
     }
 
-    result_limits.max_size = std::min(
-        prev_limits.max_size,
-        desired_limits.max_size + failed_candidates.total_cache_size);
+    chassert(prev_limits.slru_size_ratio == desired_limits.slru_size_ratio);
 
-    result_limits.max_elements = std::min(
-        prev_limits.max_elements,
-        desired_limits.max_elements + failed_candidates.total_cache_elements);
+    if (limits_applied)
+    {
+        /// Limits were applied to desired_limits, but some evictions failed.
+        /// Set result to desired + failed (capped at prev).
+        result_limits.max_size = std::min(
+            prev_limits.max_size,
+            desired_limits.max_size + failed_candidates.total_cache_size);
 
-    LOG_INFO(
-        log, "Having {} failed candidates with total size {}. "
-        "Will set current limits as {} in size and {} in elements number",
-        failed_candidates.total_cache_elements, failed_candidates.total_cache_size,
-        result_limits.max_size, result_limits.max_elements);
+        result_limits.max_elements = std::min(
+            prev_limits.max_elements,
+            desired_limits.max_elements + failed_candidates.total_cache_elements);
+
+        result_limits.slru_size_ratio = desired_limits.slru_size_ratio;
+    }
+    else
+    {
+        /// Limits were NOT applied (still at prev_limits).
+        /// Restore to prev_limits -- the failed candidates just need
+        /// their queue entries added back.
+        result_limits = prev_limits;
+    }
+
+    if (limits_applied)
+    {
+        LOG_INFO(
+            log, "Having {} failed candidates with total size {}. "
+            "Widening limits to accommodate failed candidates: "
+            "max_size={}, max_elements={}",
+            failed_candidates.total_cache_elements, failed_candidates.total_cache_size,
+            result_limits.max_size, result_limits.max_elements);
+    }
+    else
+    {
+        LOG_WARNING(
+            log, "Having {} failed candidates with total size {}. "
+            "Limits remain at max_size={}, max_elements={}, "
+            "restoring queue entries for failed candidates",
+            failed_candidates.total_cache_elements, failed_candidates.total_cache_size,
+            result_limits.max_size, result_limits.max_elements);
+    }
 
     /// The below code corresponds to the case where
     /// we failed to execute eviction from filesystem.
@@ -2453,8 +2523,10 @@ bool FileCache::doDynamicResizeImpl(
     auto cache_write_lock = cache_guard.writeLock();
     state_lock.lock();
 
-    /// Increase the max size and max elements
-    /// to the size and number of failed candidates.
+    /// If limits_applied is true, this widens the limits to accommodate
+    /// failed candidates. If limits_applied is false, this is a no-op
+    /// (prev_limits -> prev_limits) since modifySizeLimits returns false
+    /// when nothing changed.
     main_priority->modifySizeLimits(
         result_limits.max_size,
         result_limits.max_elements,
